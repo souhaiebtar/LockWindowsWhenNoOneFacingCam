@@ -16,6 +16,13 @@ def positive_float(value: str) -> float:
     return parsed
 
 
+def non_negative_float(value: str) -> float:
+    parsed = float(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("value must be 0 or greater")
+    return parsed
+
+
 def non_negative_int(value: str) -> int:
     parsed = int(value)
     if parsed < 0:
@@ -27,6 +34,7 @@ def non_negative_int(value: str) -> int:
 class AppConfig:
     idle_seconds: float
     no_face_seconds: float
+    camera_warmup_seconds: float
     poll_interval: float
     frame_interval: float
     camera_index: int
@@ -51,6 +59,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=positive_float,
         default=3.0,
         help="Continuous seconds with no detected face before locking (default: 3).",
+    )
+    parser.add_argument(
+        "--camera-warmup-seconds",
+        type=non_negative_float,
+        default=2.0,
+        help=(
+            "Seconds to let the webcam auto-adjust before the no-face timer starts "
+            "(default: 2)."
+        ),
     )
     parser.add_argument(
         "--poll-interval",
@@ -86,6 +103,7 @@ def parse_args() -> AppConfig:
     return AppConfig(
         idle_seconds=args.idle_seconds,
         no_face_seconds=args.no_face_seconds,
+        camera_warmup_seconds=args.camera_warmup_seconds,
         poll_interval=args.poll_interval,
         frame_interval=args.frame_interval,
         camera_index=args.camera_index,
@@ -129,6 +147,13 @@ def lock_workstation() -> None:
 
 
 class FaceDetector:
+    _FRONTAL_CASCADE_NAMES = (
+        "haarcascade_frontalface_default.xml",
+        "haarcascade_frontalface_alt.xml",
+        "haarcascade_frontalface_alt2.xml",
+    )
+    _PROFILE_CASCADE_NAME = "haarcascade_profileface.xml"
+
     def __init__(self, camera_index: int, min_face_size: int) -> None:
         try:
             import cv2  # type: ignore[import-not-found]
@@ -137,25 +162,13 @@ class FaceDetector:
                 "OpenCV is not installed. Run 'python -m pip install -r requirements.txt'."
             ) from exc
 
-        cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
-        if not cascade_path.exists():
-            raise FileNotFoundError(f"OpenCV Haar cascade not found at: {cascade_path}")
-
-        classifier = cv2.CascadeClassifier(str(cascade_path))
-        if classifier.empty():
-            raise RuntimeError(f"Failed to load face cascade from: {cascade_path}")
-
-        api_preference = cv2.CAP_DSHOW if hasattr(cv2, "CAP_DSHOW") else cv2.CAP_ANY
-        camera = cv2.VideoCapture(camera_index, api_preference)
-        if not camera.isOpened():
-            camera.release()
-            raise RuntimeError(
-                f"Unable to open webcam at index {camera_index}. Try a different --camera-index."
-            )
-
         self._cv2: Any = cv2
-        self._classifier: Any = classifier
-        self._camera: Any = camera
+        self._frontal_classifiers = [
+            self._load_classifier(cv2, cascade_name)
+            for cascade_name in self._FRONTAL_CASCADE_NAMES
+        ]
+        self._profile_classifier = self._load_classifier(cv2, self._PROFILE_CASCADE_NAME)
+        self._camera = self._open_camera(cv2, camera_index)
         self._min_face_size = (min_face_size, min_face_size)
 
     def __enter__(self) -> "FaceDetector":
@@ -169,22 +182,84 @@ class FaceDetector:
             self._camera.release()
             self._camera = None
 
-    def detect_face(self) -> bool:
+    def _load_classifier(self, cv2: Any, cascade_name: str) -> Any:
+        cascade_path = Path(cv2.data.haarcascades) / cascade_name
+        if not cascade_path.exists():
+            raise FileNotFoundError(f"OpenCV Haar cascade not found at: {cascade_path}")
+
+        classifier = cv2.CascadeClassifier(str(cascade_path))
+        if classifier.empty():
+            raise RuntimeError(f"Failed to load face cascade from: {cascade_path}")
+
+        return classifier
+
+    def _open_camera(self, cv2: Any, camera_index: int) -> Any:
+        backend_candidates: list[tuple[str, int]] = []
+        seen_backends: set[int] = set()
+        for backend_name in ("CAP_DSHOW", "CAP_MSMF", "CAP_ANY"):
+            backend = getattr(cv2, backend_name, None)
+            if backend is None or backend in seen_backends:
+                continue
+            seen_backends.add(backend)
+            backend_candidates.append((backend_name, backend))
+
+        attempted_backends: list[str] = []
+        for backend_name, backend in backend_candidates:
+            attempted_backends.append(backend_name)
+            camera = cv2.VideoCapture(camera_index, backend)
+            if not camera.isOpened():
+                camera.release()
+                continue
+
+            if hasattr(cv2, "CAP_PROP_BUFFERSIZE"):
+                camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            if hasattr(cv2, "CAP_PROP_FRAME_WIDTH"):
+                camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            if hasattr(cv2, "CAP_PROP_FRAME_HEIGHT"):
+                camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            return camera
+
+        attempted = ", ".join(attempted_backends) or "default backend"
+        raise RuntimeError(
+            f"Unable to open webcam at index {camera_index}. Tried backends: {attempted}. "
+            "Try a different --camera-index."
+        )
+
+    def _read_gray_frame(self) -> Any:
         if self._camera is None:
             raise RuntimeError("The webcam is already closed.")
 
         ok, frame = self._camera.read()
-        if not ok:
+        if not ok or frame is None:
             raise RuntimeError("Unable to read a frame from the webcam.")
 
         gray_frame = self._cv2.cvtColor(frame, self._cv2.COLOR_BGR2GRAY)
-        faces = self._classifier.detectMultiScale(
+        return self._cv2.equalizeHist(gray_frame)
+
+    def grab_frame(self) -> None:
+        self._read_gray_frame()
+
+    def _detect_with_classifier(self, gray_frame: Any, classifier: Any) -> bool:
+        faces = classifier.detectMultiScale(
             gray_frame,
-            scaleFactor=1.1,
-            minNeighbors=5,
+            scaleFactor=1.05,
+            minNeighbors=4,
             minSize=self._min_face_size,
         )
         return len(faces) > 0
+
+    def detect_face(self) -> bool:
+        gray_frame = self._read_gray_frame()
+
+        for classifier in self._frontal_classifiers:
+            if self._detect_with_classifier(gray_frame, classifier):
+                return True
+
+        if self._detect_with_classifier(gray_frame, self._profile_classifier):
+            return True
+
+        mirrored_frame = self._cv2.flip(gray_frame, 1)
+        return self._detect_with_classifier(mirrored_frame, self._profile_classifier)
 
 
 def wait_until_mouse_idle(config: AppConfig) -> tuple[int, int]:
@@ -209,11 +284,27 @@ def monitor_face_while_mouse_idle(
     config: AppConfig, starting_mouse_position: tuple[int, int]
 ) -> bool:
     last_position = starting_mouse_position
-    no_face_started_at = time.monotonic()
     last_face_state: bool | None = None
 
     with FaceDetector(config.camera_index, config.min_face_size) as detector:
         log("Webcam check started. Move the mouse to stop checking.")
+        if config.camera_warmup_seconds > 0:
+            log(
+                "Warming up webcam before face detection starts "
+                f"({config.camera_warmup_seconds:.1f} seconds)."
+            )
+            warmup_deadline = time.monotonic() + config.camera_warmup_seconds
+            while time.monotonic() < warmup_deadline:
+                current_position = get_cursor_position()
+                if current_position != last_position:
+                    log("Mouse moved. Stopping webcam check.")
+                    return False
+
+                last_position = current_position
+                detector.grab_frame()
+                time.sleep(min(config.frame_interval, 0.1))
+
+        last_face_seen_at = time.monotonic()
         while True:
             current_position = get_cursor_position()
             if current_position != last_position:
@@ -225,7 +316,7 @@ def monitor_face_while_mouse_idle(
             now = time.monotonic()
 
             if face_detected:
-                no_face_started_at = now
+                last_face_seen_at = now
                 if last_face_state is not True:
                     log("Face detected.")
                 last_face_state = True
@@ -233,7 +324,7 @@ def monitor_face_while_mouse_idle(
                 if last_face_state is not False:
                     log("No face detected. Waiting briefly before locking.")
                 last_face_state = False
-                if now - no_face_started_at >= config.no_face_seconds:
+                if now - last_face_seen_at >= config.no_face_seconds:
                     log("No face detected while mouse remained idle. Locking Windows.")
                     lock_workstation()
                     return True
